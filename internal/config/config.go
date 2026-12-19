@@ -22,6 +22,7 @@ import (
 
 // Config contains only deployment configuration, never Vault credentials.
 type Config struct {
+	Broker        Broker              `yaml:"broker"`
 	Reader        Reader              `yaml:"reader"`
 	Vault         Vault               `yaml:"vault"`
 	Server        Server              `yaml:"server"`
@@ -29,6 +30,7 @@ type Config struct {
 	Storage       Storage             `yaml:"storage"`
 	Gateway       GatewayClientConfig `yaml:"gateway"`
 	PrivateKeyJWT PrivateKeyJWTConfig `yaml:"privateKeyJWT"`
+	VaultInject   VaultInjectConfig   `yaml:"vaultInject"`
 }
 
 // GatewayClientConfig describes the one-to-one local Gateway control-plane
@@ -51,6 +53,12 @@ type PrivateKeyJWTConfig struct {
 	ProviderPollInterval     time.Duration `yaml:"providerPollInterval"`
 	GatewayCredentialDriver  string        `yaml:"gatewayCredentialDriver"`
 	GatewayCredentialRuntime bool          `yaml:"gatewayCredentialRuntime"`
+}
+
+// VaultInjectConfig enables pushing mapped Vault value changes into Gateway
+// provider credentials through the Gateway control API.
+type VaultInjectConfig struct {
+	Enabled bool `yaml:"enabled"`
 }
 
 type Reader struct {
@@ -181,6 +189,10 @@ func Load(path string) (Config, error) {
 	if err := document.Content[0].Decode(&cfg); err != nil {
 		return Config{}, errors.New("invalid configuration document")
 	}
+	// Vault.Validate requires a role. Broker identity creation always replaces this sentinel.
+	if cfg.Broker.Enabled && cfg.Vault.Auth.Role == "" {
+		cfg.Vault.Auth.Role = "broker-disabled-default"
+	}
 	cfg.PrivateKeyJWT.applyDefaults()
 	var extra any
 	if err := dec.Decode(&extra); !errors.Is(err, io.EOF) {
@@ -194,6 +206,9 @@ func Load(path string) (Config, error) {
 
 // Validate checks a fully populated configuration; defaults are applied by Load.
 func (c Config) Validate() error {
+	if err := c.validateBroker(); err != nil {
+		return err
+	}
 	switch c.Reader.Backend {
 	case "vault":
 		if len(c.Reader.Files.MountRoots) != 0 || len(c.Reader.Files.Mappings) != 0 {
@@ -267,14 +282,17 @@ func (c Config) Validate() error {
 	if err := c.PrivateKeyJWT.Validate(); err != nil {
 		return err
 	}
+	if c.VaultInject.Enabled && c.Reader.Backend != "vault" {
+		return errors.New("vaultInject.enabled requires reader.backend vault")
+	}
 	return c.validatePrivateKeyJWTBoundary()
 }
 
 func (c Config) validatePrivateKeyJWTBoundary() error {
-	if !c.PrivateKeyJWT.Enabled {
+	if !c.PrivateKeyJWT.Enabled && !c.VaultInject.Enabled {
 		return nil
 	}
-	if c.PrivateKeyJWT.GatewayCredentialDriver != "credential-bridge" || !c.PrivateKeyJWT.GatewayCredentialRuntime {
+	if c.PrivateKeyJWT.Enabled && (c.PrivateKeyJWT.GatewayCredentialDriver != "credential-bridge" || !c.PrivateKeyJWT.GatewayCredentialRuntime) {
 		return errors.New("privateKeyJWT.enabled requires gatewayCredentialDriver=credential-bridge and gatewayCredentialRuntime=true")
 	}
 	if err := c.Gateway.Validate(); err != nil {

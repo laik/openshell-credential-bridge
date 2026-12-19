@@ -14,6 +14,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/AIAgentRuntime/openshell-credential-bridge/internal/backend"
 	"github.com/AIAgentRuntime/openshell-credential-bridge/internal/cache"
 	"github.com/AIAgentRuntime/openshell-credential-bridge/internal/config"
 	"github.com/AIAgentRuntime/openshell-credential-bridge/internal/observe"
@@ -36,15 +37,16 @@ var (
 // are per identity, not process-wide: two tenants in different Vault
 // Enterprise namespaces or clusters are simply two Specs.
 type Spec struct {
-	ID        string // stable, e.g. "default", "role:tenant-a", "ns:t-50933-rt-1"
-	Address   string
-	Namespace string // Vault Enterprise namespace; empty = default
-	CAFile    string // empty = system roots
-	Mount     string // Kubernetes auth mount
-	Role      string
-	JWT       string // foreign service-account JWT; empty = the Bridge's projected token
-	Timeout   time.Duration
-	Retry     config.Retry
+	TokenNamespace, ServiceAccount string // TokenRequest target, never a signed token
+	ID                             string // stable, e.g. "default", "role:tenant-a", "ns:t-50933-rt-1"
+	Address                        string
+	Namespace                      string // Vault Enterprise namespace; empty = default
+	CAFile                         string // empty = system roots
+	Mount                          string // Kubernetes auth mount
+	Role                           string
+	JWT                            string // foreign service-account JWT; empty = the Bridge's projected token
+	Timeout                        time.Duration
+	Retry                          config.Retry
 }
 
 // Factory builds the underlying Vault client for a Spec. Injected for tests.
@@ -93,7 +95,17 @@ func (i *Identity) WriteField(ctx context.Context, mount, path, key, value strin
 }
 
 // Resolver exposes the identity's cached read path to the Credential Driver.
+// It satisfies tenants.TenantResolver, which is how an onboarded tenant's
+// persona reaches the driver's per-workspace resolution.
 func (i *Identity) Resolver() *cache.Resolver { return i.resolver }
+
+// Resolve and Forget forward to the identity's own cache so *Identity itself
+// satisfies tenants.TenantResolver.
+func (i *Identity) Resolve(ctx context.Context, refs []backend.Reference) ([]string, error) {
+	return i.resolver.Resolve(ctx, refs)
+}
+
+func (i *Identity) Forget(ref backend.Reference) { i.resolver.Forget(ref) }
 
 // Stats reports the identity's cache counters.
 func (i *Identity) Stats() cache.Stats { return i.resolver.Stats() }
@@ -116,7 +128,6 @@ type Manager struct {
 	live map[string]*Identity // dedup key -> identity
 	byID map[string][]string  // spec ID -> dedup keys
 	max  int
-	now  func() time.Time
 }
 
 // NewManager builds a Manager. Call SetObserver before the first Ensure.
@@ -132,7 +143,7 @@ func (m *Manager) SetObserver(o *observe.Observer) {
 
 func digest(s Spec) string {
 	h := sha256.New()
-	for _, part := range []string{s.ID, s.Address, s.Namespace, s.CAFile, s.Mount, s.Role, s.JWT} {
+	for _, part := range []string{s.ID, s.Address, s.Namespace, s.CAFile, s.Mount, s.Role, s.JWT, s.TokenNamespace, s.ServiceAccount} {
 		_, _ = h.Write([]byte(part))
 		_, _ = h.Write([]byte{0})
 	}
